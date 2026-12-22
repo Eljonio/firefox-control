@@ -1,0 +1,42 @@
+#!/bin/bash
+# firefox-remote — (пере)запуск обычного Firefox с удалённым управлением.
+# Протокол WebDriver BiDi на 127.0.0.1:${FF_PORT:-9222} (снаружи не слышно). Управление — командой ffctl.
+#   firefox-remote         включить (если Firefox открыт без управления — мягко закрыть и открыть с ним, вкладки вернутся)
+#   firefox-remote off     вернуть обычный Firefox без управления (тоже перезапуск с вкладками)
+#   firefox-remote status  включено ли
+set -u
+PORT=${FF_PORT:-9222}
+PROFILE_DIR="$HOME/snap/firefox/common/.mozilla/firefox"
+PROFILE="$PROFILE_DIR/$(awk -F= '/^Path=/{print $2; exit}' "$PROFILE_DIR/profiles.ini")"
+export DISPLAY=${DISPLAY:-:1}
+
+listening() { ss -ltn 2>/dev/null | grep -q "127.0.0.1:$PORT "; }
+main_pid() { pgrep -f '/snap/firefox/[0-9]+/usr/lib/firefox/firefox( --remote-debugging-port [0-9]+)?$' | head -1; }
+
+stop_firefox() {
+  local pid; pid=$(main_pid)
+  [ -z "$pid" ] && return 0
+  kill -TERM "$pid"                      # обычное закрытие: Firefox сам сохраняет сессию
+  for _ in $(seq 1 60); do [ -z "$(main_pid)" ] && return 0; sleep 0.5; done
+  echo "Firefox не закрылся за 30 с — закрой его руками и запусти снова" >&2; exit 1
+}
+
+restore_once() {                         # вкладки вернутся при следующем старте (один раз)
+  echo 'user_pref("browser.sessionstore.resume_session_once", true);' >> "$PROFILE/prefs.js"
+}
+
+case "${1:-on}" in
+  status)
+    listening && echo "управление включено: 127.0.0.1:$PORT" || echo "управление выключено"; exit 0 ;;
+  off)
+    stop_firefox; restore_once
+    nohup firefox >/dev/null 2>&1 &
+    echo "Firefox перезапущен без управления"; exit 0 ;;
+  on|"")
+    if listening; then echo "уже включено: 127.0.0.1:$PORT"; exit 0; fi
+    stop_firefox; restore_once
+    nohup firefox --remote-debugging-port "$PORT" >/dev/null 2>&1 &
+    for _ in $(seq 1 60); do listening && { echo "готово: управление на 127.0.0.1:$PORT"; exit 0; }; sleep 0.5; done
+    echo "Firefox запустился, но порт $PORT не слушается" >&2; exit 1 ;;
+  *) echo "использование: firefox-remote [on|off|status]" >&2; exit 2 ;;
+esac

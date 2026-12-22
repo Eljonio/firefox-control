@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""ffctl — управление обычным Firefox в фоне через WebDriver BiDi.
+
+Firefox должен быть запущен с удалённым управлением: `firefox-remote` (порт 9222, только 127.0.0.1).
+Окно не нужно и фокус не забирается: всё идёт по протоколу, не мышью.
+
+Вкладку <tab> можно указать номером из `ffctl tabs`, началом её id или куском адреса/заголовка.
+Восстановленные после перезапуска вкладки не видны, пока их не открыли (Firefox их не грузит) — нужную открой через `ffctl open`.
+
+  ffctl tabs                      список вкладок: номер, id, заголовок, адрес
+  ffctl open <url>                открыть фоновую вкладку, напечатать её id
+  ffctl nav <tab> <url>           перейти по адресу
+  ffctl text <tab>                видимый текст страницы (innerText)
+  ffctl eval <tab> '<js>'         выполнить JS в странице, напечатать результат
+  ffctl key <tab> <клавиши…>      нажать: ArrowRight PageDown Enter Escape Tab Home End ctrl+a …
+  ffctl type <tab> '<текст>'      набрать текст в поле с фокусом
+  ffctl click <tab> <x> <y>       клик в точку страницы (CSS-пиксели)
+  ffctl shot <tab> <file.png>     снимок вкладки (работает и для фоновой)
+  ffctl front <tab>               вывести вкладку на передний план (забирает фокус — только по делу)
+  ffctl file <tab> '<css>' <файл…>  приложить файл(ы) к полю <input type=file> по CSS-селектору (без окна выбора)
+  ffctl close <tab>               закрыть вкладку
+
+API сайта «как у интерфейса» (куки подставляет сам браузер — значения не достаём и не храним):
+  ffctl net <tab> [сек=8] [--reload] [--all] [--long]
+                                  подсмотреть запросы, которые страница шлёт своему бэкенду (XHR/fetch):
+                                  метод, статус, тип ответа, адрес. --reload — перезагрузить и записать с начала,
+                                  --all — показать и картинки/скрипты/стили
+  ffctl fetch <tab> <url> [МЕТОД] ['<json-тело>'] [--full]
+                                  выполнить запрос к API изнутри вкладки (тот же сайт, твоя сессия) и напечатать
+                                  статус и ответ (JSON красиво; длинный обрезается до 20 000 символов, --full — целиком)
+"""
+import base64
+import json
+import os
+import sys
+
+from websockets.sync.client import connect
+
+PORT = int(os.environ.get("FF_PORT", "9222"))
+
+KEYS = {
+    "ArrowLeft": "", "ArrowUp": "", "ArrowRight": "", "ArrowDown": "",
+    "PageUp": "", "PageDown": "", "Home": "", "End": "",
+    "Enter": "", "Escape": "", "Tab": "", "Backspace": "",
+    "Delete": "", "Space": " ",
+    "ctrl": "", "shift": "", "alt": "", "meta": "",
+}
+
+
+class Bidi:
+    def __init__(self, ws):
+        self.ws = ws
+        self.n = 0
+        self.cmd("session.new", {"capabilities": {}})
+
+    def cmd(self, method, params=None):
+        self.n += 1
+        mid = self.n
+        self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        while True:
+            msg = json.loads(self.ws.recv(timeout=120))
+            if msg.get("id") == mid:
+                if msg.get("type") == "error":
+                    sys.exit(f"{method}: {msg.get('error')}: {msg.get('message')}")
+                return msg.get("result", {})
+
+    def close(self):
+        try:
+            self.cmd("session.end")
+        except (SystemExit, Exception):
+            pass
+
+
+def value(rv):
+    """Remote value из BiDi → обычный Python."""
+    t = rv.get("type")
+    if t in ("string", "number", "boolean"):
+        return rv.get("value")
+    if t in ("undefined", "null"):
+        return None
+    if t in ("array", "set"):
+        return [value(x) for x in rv.get("value", [])]
+    if t in ("object", "map"):
+        out = {}
+        for k, v in rv.get("value", []):
+            out[k if isinstance(k, str) else json.dumps(value(k))] = value(v)
+        return out
+    return f"<{t}>"
+
+
+def evaluate(b, ctx, expr):
+    r = b.cmd("script.evaluate", {"expression": expr, "target": {"context": ctx},
+                                  "awaitPromise": True, "resultOwnership": "none"})
+    if r.get("type") == "exception":
+        sys.exit("JS: " + json.dumps(r.get("exceptionDetails", {}).get("text", r), ensure_ascii=False))
+    return value(r.get("result", {}))
+
+
+def tabs(b):
+    tree = b.cmd("browsingContext.getTree", {"maxDepth": 0}).get("contexts", [])
+    out = []
+    for c in tree:
+        try:
+            title = evaluate(b, c["context"], "document.title")
+        except SystemExit:
+            title = "?"
+        out.append({"ctx": c["context"], "url": c.get("url", ""), "title": title or ""})
+    return out
+
+
+def resolve(b, arg):
+    ts = tabs(b)
+    if arg.isdigit() and int(arg) < len(ts):
+        return ts[int(arg)]["ctx"]
+    for t in ts:
+        if t["ctx"].startswith(arg):
+            return t["ctx"]
+    low = arg.lower()
+    hits = [t for t in ts if low in t["url"].lower() or low in t["title"].lower()]
+    if len(hits) == 1:
+        return hits[0]["ctx"]
+    if not hits:
+        sys.exit(f"вкладка «{arg}» не найдена — ffctl tabs")
+    sys.exit(f"«{arg}» подходит к {len(hits)} вкладкам — уточни: " + ", ".join(h["title"][:30] for h in hits))
+
+
+def key_actions(names):
+    acts = []
+    for name in names:
+        parts = name.split("+")
+        mods, main = parts[:-1], parts[-1]
+        main = KEYS.get(main, main)
+        for m in mods:
+            acts.append({"type": "keyDown", "value": KEYS[m]})
+        acts += [{"type": "keyDown", "value": main}, {"type": "keyUp", "value": main}]
+        for m in reversed(mods):
+            acts.append({"type": "keyUp", "value": KEYS[m]})
+    return acts
+
+
+STATIC = ("image/", "font/", "text/css", "javascript", "video/", "audio/")
+
+
+def net(b, args):
+    """Записать сетевые ответы вкладки за N секунд (по умолчанию 8)."""
+    flags = {x for x in args if x.startswith("--")}
+    rest = [x for x in args if not x.startswith("--")]
+    ctx = resolve(b, rest[0])
+    secs = float(rest[1]) if len(rest) > 1 else 8.0
+    b.cmd("session.subscribe", {"events": ["network.responseCompleted"], "contexts": [ctx]})
+    if "--reload" in flags:
+        b.n += 1
+        b.ws.send(json.dumps({"id": b.n, "method": "browsingContext.reload",
+                              "params": {"context": ctx, "wait": "none"}}))
+    import time
+    end, seen = time.time() + secs, []
+    while time.time() < end:
+        try:
+            msg = json.loads(b.ws.recv(timeout=max(0.1, end - time.time())))
+        except TimeoutError:
+            break
+        if msg.get("method") != "network.responseCompleted":
+            continue
+        p = msg.get("params", {})
+        req, resp = p.get("request", {}), p.get("response", {})
+        mime = (resp.get("mimeType") or "").lower()
+        if "--all" not in flags and (any(s in mime for s in STATIC) or req.get("url", "").startswith("data:")):
+            continue
+        seen.append((req.get("method", "?"), resp.get("status", "?"), mime.split(";")[0], req.get("url", "")))
+    for m, st, mime, url in seen:
+        print(f"{m}\t{st}\t{mime}\t{url if '--long' in flags else url[:200]}")
+    if not seen:
+        print("запросов не поймано — попробуй --reload, больше секунд или сделай действие на странице во время записи")
+
+
+def api_fetch(b, args):
+    """Запрос к API сайта из контекста вкладки: credentials=include, куки ставит браузер."""
+    full = "--full" in args
+    rest = [x for x in args if x != "--full"]
+    ctx, url = resolve(b, rest[0]), rest[1]
+    method = rest[2].upper() if len(rest) > 2 else "GET"
+    body = rest[3] if len(rest) > 3 else None
+    js = ("(async () => {const o = {method: %s, credentials: 'include', headers: {'accept': 'application/json, */*'}};"
+          " const body = %s; if (body !== null) {o.body = body; o.headers['content-type'] = 'application/json';}"
+          " const r = await fetch(%s, o); const t = await r.text();"
+          " return JSON.stringify({status: r.status, type: r.headers.get('content-type') || '', body: t});})()"
+          ) % (json.dumps(method), json.dumps(body), json.dumps(url))
+    res = json.loads(evaluate(b, ctx, js))
+    text = res["body"]
+    if "json" in res["type"]:
+        try:
+            text = json.dumps(json.loads(text), ensure_ascii=False, indent=1)
+        except ValueError:
+            pass
+    if not full and len(text) > 20000:
+        text = text[:20000] + f"\n… обрезано, всего {len(res['body'])} символов (--full — целиком)"
+    print(f"HTTP {res['status']}  {res['type']}")
+    print(text)
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    try:
+        cm = connect(f"ws://127.0.0.1:{PORT}/session", max_size=None, open_timeout=5)
+        ws = cm.__enter__()
+    except Exception as e:
+        sys.exit(f"нет связи с Firefox на 127.0.0.1:{PORT} ({e}). Запусти: firefox-remote")
+    b = Bidi(ws)
+    try:
+        c = a[0]
+        if c == "tabs":
+            for i, t in enumerate(tabs(b)):
+                print(f"{i}\t{t['ctx'][:8]}\t{t['title'][:60]}\t{t['url'][:100]}")
+        elif c == "open":
+            ctx = b.cmd("browsingContext.create", {"type": "tab", "background": True})["context"]
+            b.cmd("browsingContext.navigate", {"context": ctx, "url": a[1], "wait": "complete"})
+            print(ctx)
+        elif c == "nav":
+            b.cmd("browsingContext.navigate", {"context": resolve(b, a[1]), "url": a[2], "wait": "complete"})
+        elif c == "text":
+            print(evaluate(b, resolve(b, a[1]), "document.body ? document.body.innerText : ''"))
+        elif c == "eval":
+            r = evaluate(b, resolve(b, a[1]), a[2])
+            print(r if isinstance(r, str) else json.dumps(r, ensure_ascii=False, indent=1))
+        elif c == "key":
+            ctx = resolve(b, a[1])
+            b.cmd("input.performActions", {"context": ctx, "actions": [
+                {"type": "key", "id": "kbd", "actions": key_actions(a[2:])}]})
+        elif c == "type":
+            ctx = resolve(b, a[1])
+            acts = []
+            for ch in a[2]:
+                acts += [{"type": "keyDown", "value": ch}, {"type": "keyUp", "value": ch}]
+            b.cmd("input.performActions", {"context": ctx, "actions": [
+                {"type": "key", "id": "kbd", "actions": acts}]})
+        elif c == "click":
+            ctx, x, y = resolve(b, a[1]), int(a[2]), int(a[3])
+            b.cmd("input.performActions", {"context": ctx, "actions": [{
+                "type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"},
+                "actions": [{"type": "pointerMove", "x": x, "y": y},
+                            {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}]}]})
+        elif c == "shot":
+            data = b.cmd("browsingContext.captureScreenshot", {"context": resolve(b, a[1])})["data"]
+            with open(a[2], "wb") as f:
+                f.write(base64.b64decode(data))
+            print(a[2])
+        elif c == "front":
+            b.cmd("browsingContext.activate", {"context": resolve(b, a[1])})
+        elif c == "file":
+            ctx = resolve(b, a[1])
+            nodes = b.cmd("browsingContext.locateNodes", {"context": ctx, "locator": {"type": "css", "value": a[2]}}).get("nodes", [])
+            if not nodes:
+                sys.exit(f"поле по селектору «{a[2]}» не найдено")
+            files = [os.path.abspath(x) for x in a[3:]]
+            for x in files:
+                if not os.path.isfile(x):
+                    sys.exit(f"нет файла: {x}")
+            b.cmd("input.setFiles", {"context": ctx, "element": {"sharedId": nodes[0]["sharedId"]}, "files": files})
+            print(f"приложено: {len(files)}")
+        elif c == "close":
+            b.cmd("browsingContext.close", {"context": resolve(b, a[1])})
+        elif c == "net":
+            net(b, a[1:])
+        elif c == "fetch":
+            api_fetch(b, a[1:])
+        else:
+            sys.exit(f"не знаю команду «{c}» — ffctl help")
+    finally:
+        b.close()
+        cm.__exit__(None, None, None)
+
+
+if __name__ == "__main__":
+    main()

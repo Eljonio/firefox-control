@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""ff-session-tabs [файл.jsonlz4…] — какие вкладки в сохранённой сессии Firefox (по умолчанию recovery.jsonlz4 профиля)."""
+import sys, json, struct
+def lz4_block(src, size):
+    dst = bytearray(); i = 0
+    while i < len(src):
+        tok = src[i]; i += 1
+        lit = tok >> 4
+        if lit == 15:
+            while True:
+                b = src[i]; i += 1; lit += b
+                if b != 255: break
+        dst += src[i:i+lit]; i += lit
+        if i >= len(src): break
+        off = src[i] | (src[i+1] << 8); i += 2
+        ml = tok & 15
+        if ml == 15:
+            while True:
+                b = src[i]; i += 1; ml += b
+                if b != 255: break
+        ml += 4
+        start = len(dst) - off
+        for k in range(ml): dst.append(dst[start + k])
+    return bytes(dst)
+import glob, os
+files = sys.argv[1:] or glob.glob(os.path.expanduser("~/snap/firefox/common/.mozilla/firefox/*.default/sessionstore-backups/recovery.jsonlz4"))
+for f in files:
+    d = open(f, 'rb').read()
+    assert d[:8] == b'mozLz40\0'
+    size = struct.unpack('<I', d[8:12])[0]
+    s = json.loads(lz4_block(d[12:], size))
+    print('==', f.split('/')[-1])
+    for wi, w in enumerate(s.get('windows', [])):
+        for t in w.get('tabs', []):
+            e = t['entries'][t.get('index', len(t['entries'])) - 1] if t.get('entries') else {}
+            print(wi, (e.get('title') or '')[:50], '|', (e.get('url') or '')[:90])
+    print('closed windows:', len(s.get('_closedWindows', [])))
